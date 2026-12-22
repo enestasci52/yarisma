@@ -16,6 +16,7 @@ body{font-family:'Baloo 2',system-ui,sans-serif;font-size:18px;color:var(--txt);
 h2{font-family:'Bungee',sans-serif;font-weight:400;margin:0 0 10px;font-size:20px;color:var(--gold)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
 <style>
@@ -140,7 +141,6 @@ const $=(s,r=document)=>r.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>Math.random().toString(36).slice(2,9);
 const KEY='tabk-v2',LKEY='tabk-live2',TKEY='tabk-topic',BKEY='tabk-base';
-const RELAY='https://ntfy.sh/';
 const mkP=()=>({id:uid(),name:'',ans:'',base:0,tick:false});
 let S={ver:2,players:[mkP(),mkP(),mkP(),mkP()],q:'',goal:'max',dgoal:'max',draft:'',pts:1,view:'q',rounds:[]};
 const UI={settings:false,askReset:false,askHist:false,askDel:-1};
@@ -313,13 +313,14 @@ function paintCards(){
 }
 function paintLive(){
   const el=$('#livest'),dot=$('#dot');
-  const t=live==='ok'?'Canlı: bağlantıyı açan ekran anında güncellenir.':live==='err'?'Sahneye gönderilemedi (internet ya da servis sınırı). Sonraki değişiklikte tekrar denenecek.':'Bir şey yazınca sahneye otomatik gönderilir.';
+  const n=nStage();
+  const t=live==='ok'?(n?`Canlı: ${n} sahne ekranı bağlı, yazdıkların anında görünüyor. (Bu sayfa açık kalmalı.)`:'Hazır: sahne linkini açan olunca anında görür. (Bu sayfa açık kalmalı.)'):live==='err'?'Bağlantı sunucusuna ulaşılamıyor (internet ya da engelleyici). Otomatik yeniden denenecek.':'Sahne bağlantısı kuruluyor…';
   if(el)el.textContent=(live==='ok'?'🟢 ':live==='err'?'🔴 ':'⚪ ')+t;
   if(dot){dot.className='dot '+(live==='ok'?'ok':live==='err'?'err':'');dot.title=t}
 }
 function toast(t){const el=$('#toast');if(!el)return;el.textContent=t;el.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('on'),2600)}
 
-/* ---------- sahneye yayın (ntfy.sh aktarımı) ---------- */
+/* ---------- sahneye yayın (PeerJS: tarayıcıdan tarayıcıya) ---------- */
 const rnd=()=>Array.from(crypto.getRandomValues(new Uint8Array(10)),b=>'abcdefghijkmnpqrstuvwxyz23456789'[b%32]).join('');
 function getTopic(){
   if(TOPIC)return TOPIC;
@@ -337,26 +338,34 @@ function baseUrl(){
 }
 const stageLink=()=>{const b=baseUrl();return b?b+'?sahne='+getTopic():''};
 const NOLINK='Önce sitenizin adresini yazın';
+let HP=null,HC=[],hostT=null,lastWire='';
+const nStage=()=>HC.filter(c=>c.open).length;
 function pub(ms){dirty=true;clearTimeout(tmr);tmr=setTimeout(()=>doPub(false),ms==null?0:ms)}
-let busy=false,again=false,retries=0,retryT=null;
-async function doPub(force){
-  if(busy){again=true;return}
-  const D=buildWire();const wire=JSON.stringify(D);
+function hostInit(){
+  clearTimeout(hostT);
+  if(HP){const o=HP;HP=null;HC=[];try{o.destroy()}catch(e){}}
+  lastWire=JSON.stringify(buildWire());
+  if(typeof Peer==='undefined'){live='err';paintLive();hostT=setTimeout(hostInit,8000);return}
+  let p;try{p=new Peer('tabk-'+getTopic())}catch(e){live='err';paintLive();return}
+  HP=p;live='idle';paintLive();
+  p.on('open',()=>{if(HP===p){live='ok';paintLive()}});
+  p.on('connection',c=>{
+    if(HP!==p)return;
+    HC.push(c);
+    c.on('open',()=>{try{c.send(lastWire)}catch(e){}paintLive()});
+    const drop=()=>{HC=HC.filter(x=>x!==c);paintLive()};
+    c.on('close',drop);c.on('error',drop);
+  });
+  p.on('disconnected',()=>{if(HP!==p)return;live='err';paintLive();setTimeout(()=>{if(HP===p&&!p.destroyed){try{p.reconnect()}catch(e){}}},3000)});
+  p.on('error',e=>{if(HP!==p)return;live='err';paintLive();hostT=setTimeout(()=>{if(HP===p)hostInit()},5000)});
+}
+function doPub(force){
+  const wire=JSON.stringify(buildWire());lastWire=wire;
   try{localStorage.setItem(LKEY,wire)}catch(e){}
   if(!force&&wire===lastJ)return;
-  busy=true;
-  try{
-    const r=await fetch(RELAY+getTopic(),{method:'POST',body:wire});
-    if(!r.ok)throw new Error(String(r.status));
-    lastJ=wire;live='ok';retries=0;clearTimeout(retryT);
-  }catch(e){
-    live='err';lastJ='';
-    if(retries<8){retries++;clearTimeout(retryT);retryT=setTimeout(()=>doPub(true),Math.min(30000,2000*retries))}
-  }
-  busy=false;paintLive();
-  if(again){again=false;doPub(false)}
+  lastJ=wire;
+  HC.forEach(c=>{if(c.open){try{c.send(wire)}catch(e){}}});
 }
-addEventListener('online',()=>{if(dirty&&!isStage()){retries=0;doPub(true)}});
 
 /* ---------- eylemler ---------- */
 function foldRound(r){r.rows.forEach((c,i)=>{if(S.players[i])S.players[i].base+=c.aw||0})}
@@ -405,7 +414,7 @@ function act(a,d){
     case 'delyes':if(UI.askDel>=0&&UI.askDel<S.rounds.length)S.rounds.splice(UI.askDel,1);UI.askDel=-1;break;
     case 'copy':copyLink();return;
     case 'sendnow':doPub(true);toast('Sahneye gönderiliyor…');return;
-    case 'newlink':try{localStorage.removeItem(TKEY)}catch(e){}TOPIC=null;lastJ='';toast('Yeni bağlantı üretildi, eskisi kapandı');break;
+    case 'newlink':try{localStorage.removeItem(TKEY)}catch(e){}TOPIC=null;lastJ='';hostInit();toast('Yeni bağlantı üretildi, eskisi kapandı');break;
     case 'fsx':try{document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()}catch(e){}return;
   }
   save();pub(0);renderHost();
@@ -437,30 +446,32 @@ function applyMsg(txt,id){
   try{const o=JSON.parse(txt);if(o&&Array.isArray(o.pl)){if(id)lastId=id;L=o;paintStage();setSst('');return true}}catch(e){}
   return false;
 }
-async function poll(first){
-  try{
-    const r=await fetch(RELAY+stageTopic()+'/json?poll=1&since=latest');
-    const txt=await r.text();let last=null;
-    txt.split('\n').forEach(l=>{try{const m=JSON.parse(l);if(m.event==='message')last=m}catch(e){}});
-    if(last){if(last.id!==lastId)applyMsg(last.message,last.id)}
-    else if(first)setSst('Henüz yayın yok. Yönetici bir şey yazınca burada görünecek.');
-  }catch(e){if(first)setSst('Bağlantı kurulamadı. İnternetinizi kontrol edin.')}
-}
+let SP=null,stT=null,stGot=false;
 function connectStage(){
-  if(es||pollT)return;
+  if(SP)return;
   setSst('Bağlanıyor…');
-  poll(true);
-  try{
-    es=new EventSource(RELAY+stageTopic()+'/sse');
-    es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.event==='message')applyMsg(m.message,m.id)}catch(x){}};
-  }catch(e){es=null}
-  pollT=setInterval(()=>{if(!es||es.readyState!==1)poll(false)},10000);
+  if(typeof Peer==='undefined'){setSst('Bağlantı kütüphanesi yüklenemedi. İnterneti ya da reklam engelleyiciyi kontrol edin.');stT=setTimeout(()=>location.reload(),10000);return}
+  const go=()=>{
+    if(SP){const o=SP;SP=null;try{o.destroy()}catch(e){}}
+    let p;try{p=new Peer()}catch(e){return}
+    SP=p;
+    const retry=m=>{if(SP!==p)return;if(!stGot)setSst(m);clearTimeout(stT);stT=setTimeout(()=>{if(SP===p)go()},3000)};
+    p.on('open',()=>{
+      const c=p.connect('tabk-'+stageTopic(),{reliable:true});
+      c.on('data',d=>{if(applyMsg(typeof d==='string'?d:JSON.stringify(d))){stGot=true}});
+      c.on('close',()=>retry('Bağlantı koptu, yeniden deneniyor…'));
+      c.on('error',()=>retry('Bağlantı hatası, yeniden deneniyor…'));
+    });
+    p.on('error',e=>retry(e&&e.type==='peer-unavailable'?'Yönetici bekleniyor… (yönetici sayfası açık mı?)':'Bağlantı kurulamadı, yeniden deneniyor…'));
+    p.on('disconnected',()=>retry('Sunucu bağlantısı koptu, yeniden deneniyor…'));
+  };
+  go();
 }
 function route(){
   const st=isStage();
   document.body.classList.toggle('stagemode',st);
   if(st){document.title='Sahne · Talebe Arkadaşım Bilir';loadLocalLive();paintStage();connectStage()}
-  else{document.title='Talebe Arkadaşım Bilir';setSst('');renderHost()}
+  else{document.title='Talebe Arkadaşım Bilir';setSst('');renderHost();hostInit()}
 }
 addEventListener('storage',e=>{if(isStage()&&(e.key===null||e.key===LKEY)){loadLocalLive();paintStage()}});
 load();route();
